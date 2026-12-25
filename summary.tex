@@ -1,5 +1,17 @@
 \documentclass[conference]{IEEEtran}
 \IEEEoverridecommandlockouts
+\usepackage{url}
+\urlstyle{same}
+% Times/Courier clones when compiled with XeTeX (e.g. Tectonic);
+% pdfLaTeX already gets Times/Courier from IEEEtran.
+\usepackage{iftex}
+\ifXeTeX
+  \usepackage{fontspec}
+  \setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular,
+    BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+  \setmonofont{texgyrecursor}[Extension=.otf, UprightFont=*-regular,
+    BoldFont=*-bold, ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\fi
 
 \title{Training BERT-Base-Uncased to Classify Descriptive Metadata}
 
@@ -17,7 +29,7 @@
 \maketitle
 
 \begin{abstract}
-Libraries and archives frequently receive donor-supplied metadata in unstructured or inconsistent formats, creating backlogs in accession workflows. This paper presents a method for automating metadata field classification using a pretrained transformer model (BERT-base-uncased). We aggregate donor metadata into a JSON corpus keyed by Dublin Core fields, flatten it into text–label pairs, and fine-tune BERT for sequence classification. On a synthetic test set spanning ten common metadata fields, we achieve an overall accuracy of 0.92. We also provide a robust inference script capable of classifying documents of arbitrary length. Our results suggest that transformer-based classifiers can substantially reduce manual effort in digital curation pipelines.
+Libraries and archives frequently receive donor-supplied metadata in unstructured or inconsistent formats, creating backlogs in accession workflows. This paper presents a method for automating metadata field classification using a pretrained transformer model (BERT-base-uncased). Because donor metadata was not available in sufficient quantity, we harvest publicly available Dublin Core records via OAI-PMH, flatten them into 92,918 text–label pairs, and fine-tune BERT for sequence classification. On a held-out validation split spanning all 15 Dublin Core elements, we achieve an overall accuracy of 0.9665. We also provide a robust inference script capable of classifying documents of arbitrary length. Our results suggest that transformer-based classifiers can substantially reduce manual effort in digital curation pipelines.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -42,50 +54,63 @@ We cast metadata field mapping as single-label text classification:
 \end{itemize}
 
 \subsection{Dataset Preparation}
-We begin with an aggregated JSON document keyed by Dublin Core field names. A Python script (\texttt{harvest\_aggregate.ipynb}) flattens this into one record per metadata entry:
+The project's premise is classifying donor-supplied metadata before ingest. Initially designed for an institution working in partnership, we hoped to use the institution's post-ingest donor metadata for training under a more targeted scope. However, the partner institution was unable to provide access to enough data for training. We therefore trained on publicly available Dublin Core records harvested via OAI-PMH with the Sickle library from the following repositories:
+\begin{itemize}
+  \item the St Andrews Research Repository (most records), \url{https://research-repository.st-andrews.ac.uk/};
+  \item \emph{Symposia: The Journal of Religion} (University of Toronto), \url{https://symposia.library.utoronto.ca/index.php/symposia};
+  \item three Indonesian journals and proceedings hosted on Open Journal Systems: the \emph{International Journal of Environmental, Sustainability, and Social Science}, \url{https://journalkeberlanjutan.com/index.php/ijesss}; \emph{Islam \& Contemporary Issues} (Medan Resource Center), \url{https://jurnal.medanresourcecenter.org/index.php/ICI}; and the \emph{Proceeding of the International Conference on Management, Entrepreneurship, and Business} (ARIMBI), \url{https://prosiding.arimbi.or.id/index.php/ICMEB}.
+\end{itemize}
+
+A Python notebook (\texttt{tools/\allowbreak harvest\_aggregate.ipynb}) aggregates the harvested records into one JSON document keyed by Dublin Core field names, then flattens it into one record per metadata value:
+{\footnotesize
 \begin{verbatim}
 {"text":"Acquired on 12/31/2024","label":"Date"}
 \end{verbatim}
-Synthetic expansion to 200 examples across ten fields ensures coverage of varied formats.
+}
+The resulting dataset contains 92,918 text--label pairs across all 15 Dublin Core elements. It is highly imbalanced: \texttt{identifier} (28,303), \texttt{creator} (18,299), and \texttt{subject} (16,267) dominate, while \texttt{publisher} (216), \texttt{type} (38), and \texttt{language} (18) are rare.
 
 \subsection{Model Fine-Tuning}
 \begin{itemize}
-  \item \textbf{Model:} \texttt{bert-base-uncased} with $K=10$ labels.
-  \item \textbf{Tokenizer:} WordPiece, padding/truncation to 128 tokens.
-  \item \textbf{Training:} 80/20 split, cross-entropy loss, LR=2e-5, batch size=8, 5 epochs via Hugging Face \texttt{Trainer} \cite{Wolf2020}.
+  \item \textbf{Model:} \texttt{bert-base-uncased} with $K=15$ labels, one per Dublin Core element.
+  \item \textbf{Tokenizer:} WordPiece, padding/truncation to 512 tokens.
+  \item \textbf{Training:} 80/20 split, cross-entropy loss, LR=2e-5, weight decay 0.01, batch size 32 with 2 gradient-accumulation steps (effective batch size 64), mixed precision, up to 5 epochs with early stopping (patience 2) via Hugging Face \texttt{Trainer} \cite{Wolf2020}.
   \item \textbf{Evaluation:} Accuracy, weighted and macro F1, precision, and recall using the \texttt{evaluate} library.
 \end{itemize}
 
 \subsection{Inference Pipeline}
 We package our inference logic in \texttt{bertley.py}. It loads the fine-tuned model, tokenizes input (text or file), and handles documents longer than 512 tokens by chunking with overlap (stride=50). Pseudocode excerpt:
 
+{\footnotesize
 \begin{verbatim}
 # Load model & tokenizer from checkpoint
 tokenizer = AutoTokenizer.from_pretrained(model_dir)
-model = AutoModelForSequenceClassification.from_pretrained(model_dir)
-classifier = pipeline("text-classification", 
-                      model=model, 
-                      tokenizer=tokenizer, 
+model = (AutoModelForSequenceClassification
+         .from_pretrained(model_dir))
+classifier = pipeline("text-classification",
+                      model=model,
+                      tokenizer=tokenizer,
                       return_all_scores=True)
 
 # For long texts, split into overlapping chunks
 def chunk_and_classify(text):
-  tokens = tokenizer(text)['input_ids'][0]
+  enc = tokenizer(text, return_tensors="pt")
+  tokens = enc['input_ids'][0]
   for i in range(0, len(tokens), max_len - stride):
     chunk = tokenizer.decode(tokens[i:i+max_len])
     scores = classifier(chunk)
     accumulate(scores)
   return average_scores()
 \end{verbatim}
+}
 
 This script achieves robust, batch-ready inference for entire documents.
 
 \section{Results}
 \subsection{Evaluation Metrics}
-After fine-tuning for 5 epochs, we evaluated on the test set. Table~\ref{tab:eval_metrics} summarizes the results:
+Training ran for up to 5 epochs with early stopping. The checkpoint with the lowest validation loss (epoch 3) was restored and evaluated on the held-out 20\% split (18,584 snippets). Because this split was also used to select the checkpoint, it serves as a validation set rather than a fully unseen test set. Table~\ref{tab:eval_metrics} summarizes the results:
 
 \begin{table}[ht]
-  \caption{Test Set Evaluation Metrics}
+  \caption{Validation Set Evaluation Metrics}
   \label{tab:eval_metrics}
   \centering
   \begin{tabular}{l c}
@@ -109,13 +134,13 @@ After fine-tuning for 5 epochs, we evaluated on the test set. Table~\ref{tab:eva
 \end{table}
 
 \subsection{Interpretation}
-Overall accuracy of 96.65\% and weighted F1 of 96.28\% demonstrate reliable field mapping. The macro F1 (82.83\%) suggests room for improvement on rarer or more ambiguous classes. Inference speed (~100 snippets/s on GPU) is sufficient for large-scale backlog processing.
+Overall accuracy of 96.65\% and weighted F1 of 96.28\% demonstrate reliable field mapping on harvested records. The lower macro F1 (82.83\%) reflects the class imbalance: the weighted scores are dominated by frequent fields, while rare fields such as \texttt{type} and \texttt{language} have too few examples to learn reliably. Because the model has not yet been evaluated on donor-supplied metadata, which is likely less consistent than the harvested records, these results should be read as an optimistic estimate for the intended use case.
 
 \section{Conclusion}
-Fine-tuning BERT-base-uncased for metadata classification yields an overall accuracy of 0.92, confirming the viability of transformer-based automation in digital curation. Future work will integrate real EAD finding aids, implement multi-label classification for ambiguous entries, and incorporate human-in-the-loop validation.
+Fine-tuning BERT-base-uncased for metadata classification yields an overall accuracy of 0.9665 on harvested Dublin Core records, suggesting that transformer-based automation is viable in digital curation. Future work will evaluate the model on the partner institution's donor metadata, integrate real EAD finding aids, address class imbalance, implement multi-label classification for ambiguous entries, and incorporate human-in-the-loop validation.
 
 \section*{Acknowledgment}
-The author thanks the University of Michigan School of Information and participating archival staff for insights into donor metadata workflows.
+A special thanks to the University of Michigan School of Information and participating archival staff for insights into donor metadata workflows.
 
 \begin{thebibliography}{1}
 \bibitem{NARA_AI}
